@@ -1,16 +1,14 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 use super::{Context, LintRule};
-use crate::handler::{Handler, Traverse};
+use crate::handler::Handler;
 use crate::tags::{self, Tags};
-use crate::Program;
-use deno_ast::view::{
-  CallExpr, Callee, CondExpr, DoWhileStmt, Expr, ExprOrSpread, ForStmt, Ident,
-  IfStmt, NewExpr, ParenExpr, UnaryExpr, UnaryOp, WhileStmt,
+use deno_ast::oxc::ast::ast::{
+  CallExpression, ConditionalExpression, DoWhileStatement, Expression,
+  ForStatement, IfStatement, NewExpression, Program, UnaryExpression,
+  UnaryOperator, WhileStatement,
 };
-use deno_ast::SourceRange;
-use deno_ast::SourceRanged;
-use deno_ast::SourceRangedForSpanned;
+use deno_ast::oxc::span::Span;
 use derive_more::Display;
 
 #[derive(Debug)]
@@ -43,154 +41,176 @@ impl LintRule for NoExtraBooleanCast {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    NoExtraBooleanCastHandler.traverse(program, context);
+    let mut handler = NoExtraBooleanCastHandler;
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
 struct NoExtraBooleanCastHandler;
 
-fn unexpected_call(range: SourceRange, ctx: &mut Context) {
+fn unexpected_call(span: Span, ctx: &mut Context) {
   ctx.add_diagnostic_with_hint(
-    range,
+    span,
     CODE,
     NoExtraBooleanCastMessage::BooleanCall,
     NoExtraBooleanCastHint::BooleanCall,
   );
 }
 
-fn unexpected_negation(range: SourceRange, ctx: &mut Context) {
+fn unexpected_negation(span: Span, ctx: &mut Context) {
   ctx.add_diagnostic_with_hint(
-    range,
+    span,
     CODE,
     NoExtraBooleanCastMessage::DoubleNegation,
     NoExtraBooleanCastHint::DoubleNegation,
   );
 }
 
-fn check_condition(expr: &Expr, ctx: &mut Context) {
+fn check_condition(expr: &Expression, ctx: &mut Context) {
   match expr {
-    Expr::Call(CallExpr {
-      ref callee, inner, ..
-    }) => {
-      if callee_is_boolean(callee) {
-        unexpected_call(inner.range(), ctx);
+    Expression::CallExpression(call_expr) => {
+      if callee_is_boolean(&call_expr.callee) {
+        unexpected_call(call_expr.span, ctx);
       }
     }
-    Expr::Unary(UnaryExpr { inner, ref arg, .. }) if has_n_bang(arg, 1) => {
-      unexpected_negation(inner.range(), ctx);
+    Expression::UnaryExpression(unary_expr)
+      if unary_expr.operator == UnaryOperator::LogicalNot
+        && has_n_bang(&unary_expr.argument, 1) =>
+    {
+      unexpected_negation(unary_expr.span, ctx);
     }
-    Expr::Paren(ParenExpr { ref expr, .. }) => {
-      check_condition(expr, ctx);
+    Expression::ParenthesizedExpression(paren_expr) => {
+      check_condition(&paren_expr.expression, ctx);
     }
     _ => (),
   }
 }
 
-fn check_unary_expr(unary_expr: &UnaryExpr, ctx: &mut Context) {
-  if unary_expr.op() == UnaryOp::Bang {
-    let expr = &unary_expr.arg;
-    check_unary_expr_internal(unary_expr.range(), expr, ctx);
+fn check_unary_expr(unary_expr: &UnaryExpression, ctx: &mut Context) {
+  if unary_expr.operator == UnaryOperator::LogicalNot {
+    let expr = &unary_expr.argument;
+    check_unary_expr_internal(unary_expr.span, expr, ctx);
   }
 }
 
 fn check_unary_expr_internal(
-  unary_expr_range: SourceRange,
-  internal_expr: &Expr,
+  unary_expr_span: Span,
+  internal_expr: &Expression,
   ctx: &mut Context,
 ) {
   match internal_expr {
-    Expr::Call(CallExpr { ref callee, .. }) => {
-      if callee_is_boolean(callee) {
-        unexpected_call(unary_expr_range, ctx);
+    Expression::CallExpression(call_expr) => {
+      if callee_is_boolean(&call_expr.callee) {
+        unexpected_call(unary_expr_span, ctx);
       }
     }
-    Expr::Unary(UnaryExpr { ref arg, .. }) if has_n_bang(arg, 1) => {
-      unexpected_negation(unary_expr_range, ctx);
+    Expression::UnaryExpression(unary_expr)
+      if unary_expr.operator == UnaryOperator::LogicalNot
+        && has_n_bang(&unary_expr.argument, 1) =>
+    {
+      unexpected_negation(unary_expr_span, ctx);
     }
-    Expr::Paren(ParenExpr { ref expr, .. }) => {
-      check_unary_expr_internal(unary_expr_range, expr, ctx);
+    Expression::ParenthesizedExpression(paren_expr) => {
+      check_unary_expr_internal(unary_expr_span, &paren_expr.expression, ctx);
     }
     _ => (),
   }
 }
 
-impl Handler for NoExtraBooleanCastHandler {
-  fn cond_expr(&mut self, cond_expr: &CondExpr, ctx: &mut Context) {
+impl Handler<'_> for NoExtraBooleanCastHandler {
+  fn conditional_expression(
+    &mut self,
+    cond_expr: &ConditionalExpression,
+    ctx: &mut Context,
+  ) {
     check_condition(&cond_expr.test, ctx);
   }
 
-  fn for_stmt(&mut self, for_stmt: &ForStmt, ctx: &mut Context) {
+  fn for_statement(&mut self, for_stmt: &ForStatement, ctx: &mut Context) {
     if let Some(ref test_expr) = for_stmt.test {
       check_condition(test_expr, ctx);
     }
   }
 
-  fn if_stmt(&mut self, if_stmt: &IfStmt, ctx: &mut Context) {
+  fn if_statement(&mut self, if_stmt: &IfStatement, ctx: &mut Context) {
     check_condition(&if_stmt.test, ctx);
   }
 
-  fn while_stmt(&mut self, while_stmt: &WhileStmt, ctx: &mut Context) {
+  fn while_statement(
+    &mut self,
+    while_stmt: &WhileStatement,
+    ctx: &mut Context,
+  ) {
     check_condition(&while_stmt.test, ctx);
   }
 
-  fn do_while_stmt(&mut self, do_while_stmt: &DoWhileStmt, ctx: &mut Context) {
+  fn do_while_statement(
+    &mut self,
+    do_while_stmt: &DoWhileStatement,
+    ctx: &mut Context,
+  ) {
     check_condition(&do_while_stmt.test, ctx);
   }
 
-  fn call_expr(&mut self, call_expr: &CallExpr, ctx: &mut Context) {
+  fn call_expression(&mut self, call_expr: &CallExpression, ctx: &mut Context) {
     if callee_is_boolean(&call_expr.callee) {
-      if let Some(ExprOrSpread { expr, .. }) = call_expr.args.first() {
-        check_condition(expr, ctx);
+      if let Some(arg) = call_expr.arguments.first() {
+        if let Some(expr) = arg.as_expression() {
+          check_condition(expr, ctx);
+        }
       }
     }
   }
 
-  fn new_expr(&mut self, new_expr: &NewExpr, ctx: &mut Context) {
+  fn new_expression(&mut self, new_expr: &NewExpression, ctx: &mut Context) {
     if expr_callee_is_boolean(&new_expr.callee) {
-      if let Some(ExprOrSpread { expr, .. }) =
-        new_expr.args.as_ref().and_then(|a| a.first())
-      {
-        check_condition(expr, ctx);
+      if let Some(arg) = new_expr.arguments.first() {
+        if let Some(expr) = arg.as_expression() {
+          check_condition(expr, ctx);
+        }
       }
     }
   }
 
-  fn unary_expr(&mut self, unary_expr: &UnaryExpr, ctx: &mut Context) {
+  fn unary_expression(
+    &mut self,
+    unary_expr: &UnaryExpression,
+    ctx: &mut Context,
+  ) {
     check_unary_expr(unary_expr, ctx);
   }
 }
 
-fn callee_is_boolean(callee: &Callee) -> bool {
-  match callee {
-    Callee::Expr(ref callee) => expr_callee_is_boolean(callee),
-    _ => false,
-  }
+fn callee_is_boolean(callee: &Expression) -> bool {
+  expr_callee_is_boolean(callee)
 }
 
-fn expr_callee_is_boolean(expr: &Expr) -> bool {
-  matches!(expr, Expr::Ident(Ident { inner, .. }) if inner.sym == *"Boolean")
+fn expr_callee_is_boolean(expr: &Expression) -> bool {
+  matches!(expr, Expression::Identifier(ident) if ident.name.as_str() == "Boolean")
 }
 
 /// Checks if `expr` has `n` continuous bang operators at the beginning, ignoring parentheses.
-fn has_n_bang(expr: &Expr, n: usize) -> bool {
+fn has_n_bang(expr: &Expression, n: usize) -> bool {
   if n == 0 {
     return true;
   }
 
   match expr {
-    Expr::Unary(UnaryExpr { ref arg, inner, .. }) => {
-      if inner.op == UnaryOp::Bang {
-        has_n_bang(arg, n - 1)
+    Expression::UnaryExpression(unary_expr) => {
+      if unary_expr.operator == UnaryOperator::LogicalNot {
+        has_n_bang(&unary_expr.argument, n - 1)
       } else {
         false
       }
     }
-    Expr::Paren(ParenExpr { ref expr, .. }) => has_n_bang(expr, n),
+    Expression::ParenthesizedExpression(paren_expr) => {
+      has_n_bang(&paren_expr.expression, n)
+    }
     _ => false,
   }
 }
@@ -216,6 +236,9 @@ mod tests {
       "for(;; Boolean(foo)) {}",
       "if (new Boolean(foo)) {}",
       "if (!!foo || bar) {}",
+      "if (!!foo || !!bar) {}",
+      // swc reported `~!a` as a double negation
+      "while (~!a) {}",
     };
   }
 
@@ -1900,7 +1923,26 @@ mod tests {
           message: NoExtraBooleanCastMessage::BooleanCall,
           hint: NoExtraBooleanCastHint::BooleanCall,
         }
-      ]
+      ],
+      "!Boolean(foo || bar)": [
+        {
+          col: 0,
+          message: NoExtraBooleanCastMessage::BooleanCall,
+          hint: NoExtraBooleanCastHint::BooleanCall,
+        }
+      ],
+      "!Boolean(Boolean(foo))": [
+        {
+          col: 0,
+          message: NoExtraBooleanCastMessage::BooleanCall,
+          hint: NoExtraBooleanCastHint::BooleanCall,
+        },
+        {
+          col: 9,
+          message: NoExtraBooleanCastMessage::BooleanCall,
+          hint: NoExtraBooleanCastHint::BooleanCall,
+        }
+      ],
     };
   }
 }

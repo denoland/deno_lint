@@ -1,12 +1,13 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 use super::{Context, LintRule};
-use crate::handler::{Handler, Traverse};
+use crate::handler::Handler;
+use crate::swc_util::MemberObjects;
 use crate::tags::Tags;
-use crate::Program;
-use deno_ast::view::NodeTrait;
-use deno_ast::{view as ast_view, SourceRanged};
-use if_chain::if_chain;
+use deno_ast::oxc::ast::ast::{
+  ArrowFunctionExpression, ComputedMemberExpression, Expression, Function,
+  PrivateFieldExpression, Program, StaticMemberExpression,
+};
 
 #[derive(Debug)]
 pub struct NoSyncFnInAsyncFn;
@@ -24,85 +25,170 @@ impl LintRule for NoSyncFnInAsyncFn {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program<'_>,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    NoSyncFnInAsyncFnHandler.traverse(program, context);
+    let mut handler = NoSyncFnInAsyncFnHandler::default();
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
-/// Extracts a symbol from the given member prop if the symbol is statically determined (otherwise,
-/// return `None`).
-fn extract_symbol<'a>(
-  member_prop: &'a ast_view::MemberProp,
+/// Extracts a property name from a static member expression property.
+fn extract_static_prop_name<'a>(
+  member: &'a StaticMemberExpression<'a>,
 ) -> Option<&'a str> {
-  use deno_ast::view::{Expr, Lit, MemberProp, Tpl};
-  match member_prop {
-    MemberProp::Ident(ident) => Some(ident.sym()),
-    MemberProp::PrivateName(ident) => Some(ident.name()),
-    MemberProp::Computed(prop) => match &prop.expr {
-      Expr::Lit(Lit::Str(s)) => s.value().as_str(),
-      Expr::Ident(ident) => Some(ident.sym()),
-      Expr::Tpl(Tpl { exprs, quasis, .. })
-        if exprs.is_empty() && quasis.len() == 1 =>
-      {
-        Some(quasis[0].raw())
-      }
-      _ => None,
-    },
+  Some(member.property.name.as_str())
+}
+
+/// Extracts a property name from a computed member expression.
+fn extract_computed_prop_name<'a>(
+  member: &'a ComputedMemberExpression<'a>,
+) -> Option<&'a str> {
+  match &member.expression {
+    Expression::StringLiteral(s) => s.value.as_str(),
+    Expression::Identifier(ident) => Some(ident.name.as_str()),
+    Expression::TemplateLiteral(tpl)
+      if tpl.expressions.is_empty() && tpl.quasis.len() == 1 =>
+    {
+      Some(tpl.quasis[0].value.raw.as_str())
+    }
+    _ => None,
   }
 }
 
-struct NoSyncFnInAsyncFnHandler;
+fn check_deno_sync_call(
+  obj: &Expression,
+  prop_symbol: Option<&str>,
+  span: deno_ast::oxc::span::Span,
+  inside_async_fn: bool,
+  ctx: &mut Context,
+) {
+  if !inside_async_fn {
+    return;
+  }
 
-impl Handler for NoSyncFnInAsyncFnHandler {
-  fn member_expr(
-    &mut self,
-    member_expr: &ast_view::MemberExpr,
-    ctx: &mut Context,
-  ) {
-    fn inside_async_fn(node: ast_view::Node) -> bool {
-      use deno_ast::view::Node::*;
-      match node {
-        FnDecl(decl) => decl.function.is_async(),
-        FnExpr(decl) => decl.function.is_async(),
-        ArrowExpr(decl) => decl.is_async(),
-        _ => {
-          let parent = match node.parent() {
-            Some(p) => p,
-            None => return false,
-          };
-          inside_async_fn(parent)
-        }
-      }
-    }
-
-    // Not check chained member expressions (e.g. `foo.bar.baz`)
-    if member_expr.parent().is::<ast_view::MemberExpr>() {
+  if let Expression::Identifier(ident) = obj {
+    if ident.name.as_str() != "Deno" {
       return;
     }
 
-    use deno_ast::view::Expr;
-    if_chain! {
-      if let Expr::Ident(obj) = &member_expr.obj;
-      if ctx.scope().is_global(&obj.inner.to_id());
-      let obj_symbol: &str = obj.sym();
-      if obj_symbol == "Deno";
-      if let Some(prop_symbol) = extract_symbol(&member_expr.prop);
-      if let Some(async_name) = prop_symbol.strip_suffix("Sync");
-      if inside_async_fn(member_expr.as_node());
-      then {
+    if let Some(prop) = prop_symbol {
+      if let Some(async_name) = prop.strip_suffix("Sync") {
         ctx.add_diagnostic_with_hint(
-          member_expr.range(),
+          span,
           CODE,
           MESSAGE,
-          format!("Consider changing this to an async equivalent: `await Deno.{}(..)`",
-            async_name),
+          format!(
+            "Consider changing this to an async equivalent: `await Deno.{}(..)`",
+            async_name
+          ),
         );
       }
     }
+  }
+}
+
+#[derive(Default)]
+struct NoSyncFnInAsyncFnHandler {
+  /// Whether each enclosing function is async, innermost last. Only the
+  /// innermost function matters: a sync callback inside an async function
+  /// does not block the async one.
+  fn_stack: Vec<bool>,
+  member_objects: MemberObjects,
+}
+
+impl NoSyncFnInAsyncFnHandler {
+  fn inside_async_fn(&self) -> bool {
+    self.fn_stack.last().copied().unwrap_or(false)
+  }
+}
+
+impl Handler<'_> for NoSyncFnInAsyncFnHandler {
+  fn function(&mut self, n: &Function, _ctx: &mut Context) {
+    self.fn_stack.push(n.r#async);
+  }
+
+  fn function_exit(&mut self, _n: &Function, _ctx: &mut Context) {
+    self.fn_stack.pop();
+  }
+
+  fn arrow_function_expression(
+    &mut self,
+    n: &ArrowFunctionExpression,
+    _ctx: &mut Context,
+  ) {
+    self.fn_stack.push(n.r#async);
+  }
+
+  fn arrow_function_expression_exit(
+    &mut self,
+    _n: &ArrowFunctionExpression,
+    _ctx: &mut Context,
+  ) {
+    self.fn_stack.pop();
+  }
+
+  fn static_member_expression(
+    &mut self,
+    member: &StaticMemberExpression,
+    ctx: &mut Context,
+  ) {
+    // Not check chained member expressions (e.g. `foo.bar.baz`)
+    self.member_objects.visit(&member.object);
+    if self.member_objects.is_object_of_member(member.span) {
+      return;
+    }
+
+    let prop = extract_static_prop_name(member);
+    check_deno_sync_call(
+      &member.object,
+      prop,
+      member.span,
+      self.inside_async_fn(),
+      ctx,
+    );
+  }
+
+  fn computed_member_expression(
+    &mut self,
+    member: &ComputedMemberExpression,
+    ctx: &mut Context,
+  ) {
+    self.member_objects.visit(&member.object);
+    if self.member_objects.is_object_of_member(member.span) {
+      return;
+    }
+
+    let prop = extract_computed_prop_name(member);
+    check_deno_sync_call(
+      &member.object,
+      prop,
+      member.span,
+      self.inside_async_fn(),
+      ctx,
+    );
+  }
+
+  fn private_field_expression(
+    &mut self,
+    member: &PrivateFieldExpression,
+    ctx: &mut Context,
+  ) {
+    self.member_objects.visit(&member.object);
+    if self.member_objects.is_object_of_member(member.span) {
+      return;
+    }
+
+    let prop = Some(member.field.name.as_str());
+    check_deno_sync_call(
+      &member.object,
+      prop,
+      member.span,
+      self.inside_async_fn(),
+      ctx,
+    );
   }
 }
 
@@ -136,6 +222,14 @@ mod tests {
         }
       }
       "#,
+          r#"
+      async function foo() {
+        const read = (path) => Deno.readTextFileSync(path);
+        [].map(function (path) {
+          return Deno.readTextFileSync(path);
+        });
+      }
+      "#,
         }
   }
 
@@ -160,6 +254,18 @@ mod tests {
         Deno.readTextFileSync("");
       }
       "#: [{ line: 3, col: 8 }],
+      r#"
+      class Foo {
+        async foo(things) {
+          Deno.readTextFileSync("");
+        }
+      }
+      "#: [{ line: 4, col: 10 }],
+      r#"
+      function foo() {
+        return async () => Deno.readTextFileSync("");
+      }
+      "#: [{ line: 3, col: 27 }],
     }
   }
 }

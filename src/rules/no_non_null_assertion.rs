@@ -1,10 +1,8 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 use super::{Context, LintRule};
-use crate::handler::{Handler, Traverse};
-use crate::Program;
-use deno_ast::view::TsNonNullExpr;
-use deno_ast::SourceRanged;
+use crate::handler::Handler;
+use deno_ast::oxc::ast::ast::*;
 use derive_more::Display;
 
 #[derive(Debug)]
@@ -23,26 +21,35 @@ impl LintRule for NoNonNullAssertion {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    NoNonNullAssertionHandler.traverse(program, context);
+    let mut handler = NoNonNullAssertionHandler::default();
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
-struct NoNonNullAssertionHandler;
+#[derive(Default)]
+struct NoNonNullAssertionHandler {
+  /// Non-null assertions directly inside another one (the inner `x!` of
+  /// `x!!`), which are reported as part of the outermost one.
+  nested: std::collections::HashSet<deno_ast::oxc::span::Span>,
+}
 
-impl Handler for NoNonNullAssertionHandler {
-  fn ts_non_null_expr(
+impl Handler<'_> for NoNonNullAssertionHandler {
+  fn ts_non_null_expression(
     &mut self,
-    non_null_expr: &TsNonNullExpr,
+    non_null_expr: &TSNonNullExpression,
     ctx: &mut Context,
   ) {
-    if !non_null_expr.parent().is::<TsNonNullExpr>() {
+    if let Expression::TSNonNullExpression(inner) = &non_null_expr.expression {
+      self.nested.insert(inner.span);
+    }
+    if !self.nested.contains(&non_null_expr.span) {
       ctx.add_diagnostic(
-        non_null_expr.range(),
+        non_null_expr.span,
         CODE,
         NoNonNullAssertionMessage::Unexpected,
       );

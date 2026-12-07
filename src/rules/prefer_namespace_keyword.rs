@@ -1,13 +1,11 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 use super::{Context, LintRule};
-use crate::handler::{Handler, Traverse};
+use crate::handler::Handler;
 use crate::tags::{self, Tags};
-use crate::Program;
-use deno_ast::view::{TsModuleDecl, TsModuleName};
-use deno_ast::SourceRanged;
-use once_cell::sync::Lazy;
-use regex::Regex;
+use deno_ast::oxc::ast::ast::{
+  Program, TSNamespaceDeclaration, TSNamespaceDeclarationKind,
+};
 
 #[derive(Debug)]
 pub struct PreferNamespaceKeyword;
@@ -24,31 +22,28 @@ impl LintRule for PreferNamespaceKeyword {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    PreferNamespaceKeywordHandler.traverse(program, context);
+    let mut handler = PreferNamespaceKeywordHandler;
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
 struct PreferNamespaceKeywordHandler;
 
-impl Handler for PreferNamespaceKeywordHandler {
-  fn ts_module_decl(&mut self, mod_decl: &TsModuleDecl, ctx: &mut Context) {
-    if let TsModuleName::Str(_) = &mod_decl.id {
-      return;
-    }
-    static KEYWORD: Lazy<Regex> =
-      Lazy::new(|| Regex::new(r"(declare\s)?(?P<keyword>\w+)").unwrap());
-
-    let snippet = mod_decl.text_fast(ctx.text_info());
-    if let Some(capt) = KEYWORD.captures(snippet) {
-      let keyword = capt.name("keyword").unwrap().as_str();
-      if keyword == "module" && !mod_decl.global() {
-        ctx.add_diagnostic(mod_decl.range(), CODE, MESSAGE)
-      }
+impl Handler<'_> for PreferNamespaceKeywordHandler {
+  // `declare module "foo" {}` is a `TSExternalModuleDeclaration`, which is
+  // intentionally not handled here.
+  fn ts_namespace_declaration(
+    &mut self,
+    mod_decl: &TSNamespaceDeclaration,
+    ctx: &mut Context,
+  ) {
+    if mod_decl.kind == TSNamespaceDeclarationKind::Module {
+      ctx.add_diagnostic(mod_decl.span, CODE, MESSAGE)
     }
   }
 }

@@ -3,17 +3,12 @@
 use super::Context;
 use super::LintRule;
 use crate::handler::Handler;
-use crate::handler::Traverse;
 use crate::tags;
 use crate::tags::Tags;
-use crate::Program;
-
-use deno_ast::view::Expr;
-use deno_ast::view::OptChainBase;
-use deno_ast::view::OptChainExpr;
-use deno_ast::view::TsNonNullExpr;
-use deno_ast::SourceRange;
-use deno_ast::SourceRanged;
+use deno_ast::oxc::ast::ast::{
+  ChainElement, ChainExpression, Expression, Program, TSNonNullExpression,
+};
+use deno_ast::oxc::span::Span;
 use derive_more::Display;
 
 #[derive(Debug)]
@@ -42,20 +37,21 @@ impl LintRule for NoExtraNonNullAssertion {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    NoExtraNonNullAssertionHandler.traverse(program, context);
+    let mut handler = NoExtraNonNullAssertionHandler;
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
 struct NoExtraNonNullAssertionHandler;
 
-fn add_diagnostic(range: SourceRange, ctx: &mut Context) {
+fn add_diagnostic(span: Span, ctx: &mut Context) {
   ctx.add_diagnostic_with_hint(
-    range,
+    span,
     CODE,
     NoExtraNonNullAssertionMessage::Unexpected,
     NoExtraNonNullAssertionHint::Remove,
@@ -63,49 +59,89 @@ fn add_diagnostic(range: SourceRange, ctx: &mut Context) {
 }
 
 fn check_expr_for_nested_non_null_assert(
-  range: SourceRange,
-  expr: &Expr,
+  span: Span,
+  expr: &Expression,
   ctx: &mut Context,
 ) {
   match expr {
-    Expr::TsNonNull(_) => add_diagnostic(range, ctx),
-    Expr::Paren(paren_expr) => {
-      check_expr_for_nested_non_null_assert(range, &paren_expr.expr, ctx)
+    Expression::TSNonNullExpression(_) => add_diagnostic(span, ctx),
+    Expression::ParenthesizedExpression(paren_expr) => {
+      check_expr_for_nested_non_null_assert(span, &paren_expr.expression, ctx)
     }
     _ => {}
   }
 }
 
-impl Handler for NoExtraNonNullAssertionHandler {
-  fn ts_non_null_expr(
+impl Handler<'_> for NoExtraNonNullAssertionHandler {
+  fn ts_non_null_expression(
     &mut self,
-    ts_non_null_expr: &TsNonNullExpr,
+    ts_non_null_expr: &TSNonNullExpression,
     ctx: &mut Context,
   ) {
     check_expr_for_nested_non_null_assert(
-      ts_non_null_expr.range(),
-      &ts_non_null_expr.expr,
+      ts_non_null_expr.span,
+      &ts_non_null_expr.expression,
       ctx,
     );
   }
 
-  fn opt_chain_expr(
+  fn chain_expression(
     &mut self,
-    opt_chain_expr: &OptChainExpr,
+    chain_expr: &ChainExpression,
     ctx: &mut Context,
   ) {
-    // A non-null assertion is only "extra" when the access applied to it is
-    // itself optional, e.g. `foo!?.bar`. When the link is not optional — as in
-    // `(a?.b)!.c` or `(a?.b)![c]`, where the `?.` belongs to an earlier link —
-    // the assertion applies to the optional-chain *result* and is meaningful.
-    if !opt_chain_expr.inner.optional {
-      return;
-    }
-    let expr = match &opt_chain_expr.base {
-      OptChainBase::Member(member_expr) => &member_expr.obj,
-      OptChainBase::Call(call_expr) => &call_expr.callee,
+    // swc nested a separate optional-chain node for each `?.` link, so check
+    // every link of the chain, not just the outermost one: `x!?.y.z` has
+    // an extra assertion on its inner `x!?.y` link.
+    let mut link = match &chain_expr.expression {
+      ChainElement::CallExpression(call_expr) => {
+        Some((call_expr.span, call_expr.optional, &call_expr.callee))
+      }
+      ChainElement::StaticMemberExpression(member_expr) => {
+        Some((member_expr.span, member_expr.optional, &member_expr.object))
+      }
+      ChainElement::ComputedMemberExpression(member_expr) => {
+        Some((member_expr.span, member_expr.optional, &member_expr.object))
+      }
+      ChainElement::PrivateFieldExpression(member_expr) => {
+        Some((member_expr.span, member_expr.optional, &member_expr.object))
+      }
+      ChainElement::TSNonNullExpression(_) => None,
     };
-    check_expr_for_nested_non_null_assert(opt_chain_expr.range(), expr, ctx);
+
+    while let Some((span, optional, object)) = link {
+      // A non-null assertion is only "extra" when the access applied to it
+      // is itself optional, e.g. `foo!?.bar`.
+      if optional {
+        check_expr_for_nested_non_null_assert(span, object, ctx);
+      }
+      link = next_chain_link(object);
+    }
+  }
+}
+
+/// The link of an optional chain that `expr` (the object or callee of the
+/// previous link) belongs to, if any.
+fn next_chain_link<'b, 'a>(
+  expr: &'b Expression<'a>,
+) -> Option<(Span, bool, &'b Expression<'a>)> {
+  match expr {
+    Expression::CallExpression(call_expr) => {
+      Some((call_expr.span, call_expr.optional, &call_expr.callee))
+    }
+    Expression::StaticMemberExpression(member_expr) => {
+      Some((member_expr.span, member_expr.optional, &member_expr.object))
+    }
+    Expression::ComputedMemberExpression(member_expr) => {
+      Some((member_expr.span, member_expr.optional, &member_expr.object))
+    }
+    Expression::PrivateFieldExpression(member_expr) => {
+      Some((member_expr.span, member_expr.optional, &member_expr.object))
+    }
+    Expression::TSNonNullExpression(non_null) => {
+      next_chain_link(&non_null.expression)
+    }
+    _ => None,
   }
 }
 
@@ -188,6 +224,33 @@ mod tests {
       r#"function foo(bar?: { str: string }) { return bar?.str!?.length; }"#: [
         {
           col: 45,
+          message: NoExtraNonNullAssertionMessage::Unexpected,
+          hint: NoExtraNonNullAssertionHint::Remove,
+        }
+      ],
+      // an extra assertion on an inner link of the chain
+      r#"x!?.y.z;"#: [
+        {
+          col: 0,
+          message: NoExtraNonNullAssertionMessage::Unexpected,
+          hint: NoExtraNonNullAssertionHint::Remove,
+        }
+      ],
+      r#"x!?.[y].z;"#: [
+        {
+          col: 0,
+          message: NoExtraNonNullAssertionMessage::Unexpected,
+          hint: NoExtraNonNullAssertionHint::Remove,
+        }
+      ],
+      r#"x!?.y()!?.z;"#: [
+        {
+          col: 0,
+          message: NoExtraNonNullAssertionMessage::Unexpected,
+          hint: NoExtraNonNullAssertionHint::Remove,
+        },
+        {
+          col: 0,
           message: NoExtraNonNullAssertionMessage::Unexpected,
           hint: NoExtraNonNullAssertionHint::Remove,
         }

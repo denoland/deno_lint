@@ -1,16 +1,15 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
-use super::program_ref;
 use super::{Context, LintRule};
 use crate::tags::{self, Tags};
-use crate::Program;
-use crate::ProgramRef;
-use deno_ast::swc::ast::Id;
-use deno_ast::swc::ecma_visit::noop_visit_type;
-use deno_ast::swc::{
-  ast::*, ecma_visit::Visit, ecma_visit::VisitWith, utils::find_pat_ids,
+use deno_ast::oxc::ast::ast::{
+  ArrowFunctionExpression, BindingIdentifier, BindingPattern, FormalParameter,
+  FormalParameterRest, Function, FunctionType, ObjectProperty, Program,
+  PropertyDefinition, PropertyKind, TSType, VariableDeclarator,
 };
-use deno_ast::SourceRangedForSpanned;
+use deno_ast::oxc::ast_visit::{walk, Visit};
+use deno_ast::oxc::syntax::scope::ScopeFlags;
+use deno_ast::oxc::syntax::symbol::SymbolId;
 
 use std::collections::HashSet;
 
@@ -29,74 +28,136 @@ impl LintRule for NoRedeclare {
     CODE
   }
 
-  fn lint_program_with_ast_view<'view>(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context<'view>,
-    program: Program<'view>,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    let program = program_ref(program);
     let mut visitor = NoRedeclareVisitor {
       context,
-      bindings: Default::default(),
+      declared: Default::default(),
     };
-    match program {
-      ProgramRef::Module(m) => visitor.visit_module(m),
-      ProgramRef::Script(s) => visitor.visit_script(s),
-    }
+    visitor.visit_program(program);
   }
 }
 
-struct NoRedeclareVisitor<'c, 'view> {
-  context: &'c mut Context<'view>,
-  /// TODO(kdy1): Change this to HashMap<Id, Vec<SourceRange>> and use those ranges to point previous bindings/
-  bindings: HashSet<Id>,
+struct NoRedeclareVisitor<'c, 'a> {
+  context: &'c mut Context<'a>,
+  /// Symbols that already have a declaration. A redeclaration (`var a; var
+  /// a;`, or a duplicate parameter) binds the same symbol again.
+  declared: HashSet<SymbolId>,
 }
 
 impl NoRedeclareVisitor<'_, '_> {
-  fn declare(&mut self, i: &Ident) {
-    let id = i.to_id();
+  fn declare(&mut self, ident: &BindingIdentifier) {
+    if let Some(symbol_id) = ident.symbol_id.get() {
+      if !self.declared.insert(symbol_id) {
+        self.context.add_diagnostic(ident.span, CODE, MESSAGE);
+      }
+    }
+  }
 
-    if !self.bindings.insert(id) {
-      self.context.add_diagnostic(i.range(), CODE, MESSAGE);
+  fn declare_pattern(&mut self, pattern: &BindingPattern) {
+    let mut idents = Vec::new();
+    collect_binding_idents(pattern, &mut idents);
+    for ident in idents {
+      self.declare(ident);
     }
   }
 }
 
-impl Visit for NoRedeclareVisitor<'_, '_> {
-  noop_visit_type!();
-
-  fn visit_fn_decl(&mut self, f: &FnDecl) {
-    if f.function.body.is_none() {
+// This mirrors swc's visitor on main, which only looked at function
+// declarations, variable declarators and the parameters of functions
+// (not of arrow functions or object setters), and never inside types or
+// variable initializers.
+impl<'a> Visit<'a> for NoRedeclareVisitor<'_, 'a> {
+  fn visit_function(&mut self, f: &Function<'a>, flags: ScopeFlags) {
+    if f.body.is_none() {
       return;
     }
-
-    self.declare(&f.ident);
-
-    f.visit_children_with(self);
+    if f.r#type == FunctionType::FunctionDeclaration {
+      if let Some(id) = &f.id {
+        self.declare(id);
+      }
+    }
+    walk::walk_function(self, f, flags);
   }
 
-  fn visit_var_declarator(&mut self, v: &VarDeclarator) {
-    let ids: Vec<Ident> = find_pat_ids(&v.name);
+  fn visit_formal_parameter(&mut self, param: &FormalParameter<'a>) {
+    self.declare_pattern(&param.pattern);
+    walk::walk_formal_parameter(self, param);
+  }
 
-    for id in ids {
-      self.declare(&id);
+  fn visit_formal_parameter_rest(&mut self, rest: &FormalParameterRest<'a>) {
+    self.declare_pattern(&rest.rest.argument);
+    walk::walk_formal_parameter_rest(self, rest);
+  }
+
+  fn visit_arrow_function_expression(
+    &mut self,
+    arrow: &ArrowFunctionExpression<'a>,
+  ) {
+    // swc's arrow parameters were patterns, not params, so weren't checked.
+    walk::walk_arrow_function_body(self, &arrow.body);
+  }
+
+  fn visit_object_property(&mut self, prop: &ObjectProperty<'a>) {
+    if prop.kind == PropertyKind::Set {
+      self.visit_property_key(&prop.key);
+      if let deno_ast::oxc::ast::ast::Expression::FunctionExpression(func) =
+        &prop.value
+      {
+        if let Some(body) = &func.body {
+          self.visit_function_body(body);
+        }
+      }
+      return;
+    }
+    walk::walk_object_property(self, prop);
+  }
+
+  fn visit_variable_declarator(&mut self, v: &VariableDeclarator<'a>) {
+    self.declare_pattern(&v.id);
+  }
+
+  fn visit_property_definition(&mut self, p: &PropertyDefinition<'a>) {
+    if let Some(expr) = p.key.as_expression() {
+      self.visit_expression(expr);
+    }
+
+    if let Some(value) = &p.value {
+      self.visit_expression(value);
     }
   }
 
-  fn visit_param(&mut self, p: &Param) {
-    let ids: Vec<Ident> = find_pat_ids(&p.pat);
+  fn visit_ts_type(&mut self, _ty: &TSType<'a>) {}
+}
 
-    for id in ids {
-      self.declare(&id);
+fn collect_binding_idents<'b, 'a>(
+  pattern: &'b BindingPattern<'a>,
+  out: &mut Vec<&'b BindingIdentifier<'a>>,
+) {
+  match pattern {
+    BindingPattern::BindingIdentifier(ident) => out.push(ident),
+    BindingPattern::ObjectPattern(obj) => {
+      for prop in &obj.properties {
+        collect_binding_idents(&prop.value, out);
+      }
+      if let Some(rest) = &obj.rest {
+        collect_binding_idents(&rest.argument, out);
+      }
     }
-  }
-
-  fn visit_class_prop(&mut self, p: &ClassProp) {
-    if let PropName::Computed(_) = &p.key {
-      p.key.visit_with(self);
+    BindingPattern::ArrayPattern(arr) => {
+      for elem in arr.elements.iter().flatten() {
+        collect_binding_idents(elem, out);
+      }
+      if let Some(rest) = &arr.rest {
+        collect_binding_idents(&rest.argument, out);
+      }
     }
-
-    p.value.visit_with(self);
+    BindingPattern::AssignmentPattern(assign) => {
+      collect_binding_idents(&assign.left, out);
+    }
   }
 }
 
@@ -108,6 +169,10 @@ mod tests {
   fn no_redeclare_valid() {
     assert_lint_ok! {
       NoRedeclare,
+      // swc didn't check arrow function parameters or variable initializers
+      "const f = (a, a) => {};",
+      // separate namespaces with the same name have separate scopes
+      "namespace N { export const a = 1; } namespace N { export const a = 2; }",
       "var a = 3; var b = function() { var a = 10; };",
       "var a = 3; a = 10;",
       "if (true) {\n    let b = 2;\n} else {    \nlet b = 3;\n}",
@@ -120,6 +185,44 @@ mod tests {
 
       // https://github.com/denoland/deno_lint/issues/615
       "class T { #foo(x) {} #bar(x) {} }",
+      r#"
+      async function test(t) {
+        await t.step("one", async () => {
+          const err = await assertRejects(() => foo());
+        });
+        await t.step("two", async () => {
+          const err = await assertRejects(() => bar());
+        });
+      }
+      "#,
+      r#"
+      async function build(config) {
+        const env = {};
+        for (const key of Object.keys(env)) {
+          delete env[key];
+        }
+        if (config.cacheConfig !== undefined) {
+          if (cache) {
+            const key = new URL("https://example.com/" + config.cacheConfig.key);
+            await cache.match(key);
+          }
+        }
+      }
+      "#,
+      r#"
+      async function* runWithPipedLogs(result) {
+        while (stdoutRead || stderrRead) {
+          const { result, level } = await Promise.race([
+            stdoutRead,
+            stderrRead,
+          ]);
+          yield {
+            level,
+            message: result.value,
+          };
+        }
+      }
+      "#,
     };
   }
 
@@ -128,6 +231,9 @@ mod tests {
     assert_lint_err! {
       NoRedeclare,
       "var a = 3; var a = 10;": [{col: 15, message: MESSAGE}],
+      // duplicate parameters are reported once
+      "function f(a, a) {}": [{col: 14, message: MESSAGE}],
+      "function f(a, ...a) {}": [{col: 17, message: MESSAGE}],
       "switch(foo) { case a: var b = 3;\ncase b: var b = 4}": [{col: 12, line: 2, message: MESSAGE}],
       "var a = 3; var a = 10;": [{col: 15, message: MESSAGE}],
       "var a = {}; var a = [];": [{col: 16, message: MESSAGE}],

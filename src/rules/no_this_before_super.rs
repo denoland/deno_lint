@@ -1,11 +1,16 @@
 // Copyright 2018-2024 the Deno authors. All rights reserved. MIT license.
 
 use super::{Context, LintRule};
-use crate::handler::{Handler, Traverse};
+use crate::handler::Handler;
 use crate::tags::{self, Tags};
-use crate::Program;
-use deno_ast::view::NodeTrait;
-use deno_ast::{view as ast_view, SourceRange, SourceRanged};
+use deno_ast::oxc::ast::ast::{
+  ArrowFunctionExpression, CallExpression, Class, Expression, Function,
+  FunctionBody, MethodDefinitionKind, Program, Statement, Super,
+  ThisExpression,
+};
+use deno_ast::oxc::ast_visit::{walk, Visit};
+use deno_ast::oxc::span::Span;
+use deno_ast::oxc::syntax::scope::ScopeFlags;
 
 #[derive(Debug)]
 pub struct NoThisBeforeSuper;
@@ -23,172 +28,120 @@ impl LintRule for NoThisBeforeSuper {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program<'_>,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    let mut handler = NoThisBeforeSuperHandler::new();
-    handler.traverse(program, context);
+    let mut handler = NoThisBeforeSuperHandler {
+      is_derived_class: Vec::new(),
+    };
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
 struct NoThisBeforeSuperHandler {
-  /// Stores bools that represent whether classes are derived one or not.
-  /// When it enters a class, a bool value is pushed into this vector. And when it leaves the
-  /// class, pop the last value of vector.
-  /// The last value of the vector indicates whether we are now in a derived class or not.
   is_derived_class: Vec<bool>,
 }
 
 impl NoThisBeforeSuperHandler {
-  fn new() -> Self {
-    Self {
-      is_derived_class: Vec::new(),
-    }
-  }
-
-  fn enter_class(&mut self, is_derived: bool) {
-    self.is_derived_class.push(is_derived);
-  }
-
-  fn leave_class(&mut self) {
-    assert!(!self.is_derived_class.is_empty());
-    self.is_derived_class.pop();
-  }
-
   fn inside_derived_class(&self) -> bool {
-    match self.is_derived_class.as_slice() {
-      [] => false,
-      [x] => *x,
-      [.., x] => *x,
-    }
-  }
-}
-
-impl Handler for NoThisBeforeSuperHandler {
-  fn on_enter_node(&mut self, node: ast_view::Node, _ctx: &mut Context) {
-    if let ast_view::Node::Class(class) = node {
-      let is_derived = class.super_class.is_some();
-      self.enter_class(is_derived);
-    }
-  }
-
-  fn on_exit_node(&mut self, node: ast_view::Node, _ctx: &mut Context) {
-    if matches!(node, ast_view::Node::Class(_)) {
-      self.leave_class();
-    }
-  }
-
-  fn constructor(&mut self, cons: &ast_view::Constructor, ctx: &mut Context) {
-    if !self.inside_derived_class() {
-      return;
-    }
-
-    if let Some(body) = cons.body {
-      for stmt in body.stmts {
-        let mut checker = SuperCallChecker::new(stmt.range());
-        checker.traverse(*stmt, ctx);
-        match checker.result() {
-          None => (),
-          Some(FirstAppeared::SuperCalled) => break,
-          Some(FirstAppeared::ThisAccessed(range))
-          | Some(FirstAppeared::SuperAccessed(range)) => {
-            ctx.add_diagnostic_with_hint(range, CODE, MESSAGE, HINT);
-          }
-        }
-      }
-    }
+    self.is_derived_class.last().copied().unwrap_or(false)
   }
 }
 
 enum FirstAppeared {
   SuperCalled,
-  SuperAccessed(SourceRange),
-  ThisAccessed(SourceRange),
+  SuperAccessed(Span),
+  ThisAccessed(Span),
 }
 
+fn check_stmt_for_this_before_super(stmt: &Statement) -> Option<FirstAppeared> {
+  let mut checker = SuperCallChecker { result: None };
+  checker.visit_statement(stmt);
+  checker.result
+}
+
+/// Finds whether `this`, `super` or a `super()` call comes first in a
+/// statement, skipping nested functions.
 struct SuperCallChecker {
-  first_appeared: Option<FirstAppeared>,
-  root_range: SourceRange,
+  result: Option<FirstAppeared>,
 }
 
 impl SuperCallChecker {
-  fn new(root_range: SourceRange) -> Self {
-    Self {
-      first_appeared: None,
-      root_range,
+  fn record(&mut self, appeared: FirstAppeared) {
+    if self.result.is_none() {
+      self.result = Some(appeared);
     }
-  }
-
-  fn yet_appeared(&self) -> bool {
-    self.first_appeared.is_none()
-  }
-
-  fn result(self) -> Option<FirstAppeared> {
-    self.first_appeared
-  }
-
-  fn node_is_inside_function(&self, node: ast_view::Node) -> bool {
-    fn inside_function(
-      root_range: SourceRange,
-      cur_node: ast_view::Node,
-    ) -> bool {
-      // Stop recursion if the current node gets out of root_node.
-      if !root_range.contains(&cur_node.range()) {
-        return false;
-      }
-
-      if matches!(
-        cur_node,
-        ast_view::Node::Function(_) | ast_view::Node::ArrowExpr(_)
-      ) {
-        return true;
-      }
-
-      inside_function(root_range, cur_node.parent().unwrap())
-    }
-
-    inside_function(self.root_range, node)
   }
 }
 
-impl Handler for SuperCallChecker {
-  fn this_expr(&mut self, this_expr: &ast_view::ThisExpr, _ctx: &mut Context) {
-    if self.node_is_inside_function(this_expr.as_node()) {
-      return;
-    }
-
-    if self.yet_appeared() {
-      self.first_appeared =
-        Some(FirstAppeared::ThisAccessed(this_expr.range()));
-    }
+impl<'a> Visit<'a> for SuperCallChecker {
+  fn visit_this_expression(&mut self, this: &ThisExpression) {
+    self.record(FirstAppeared::ThisAccessed(this.span));
   }
 
-  fn super_(&mut self, super_: &ast_view::Super, _ctx: &mut Context) {
-    if self.node_is_inside_function(super_.as_node()) {
-      return;
-    }
-
-    if self.yet_appeared() {
-      self.first_appeared = Some(FirstAppeared::SuperAccessed(super_.range()));
-    }
+  fn visit_super(&mut self, super_: &Super) {
+    self.record(FirstAppeared::SuperAccessed(super_.span));
   }
 
-  fn call_expr(&mut self, call_expr: &ast_view::CallExpr, ctx: &mut Context) {
-    if self.node_is_inside_function(call_expr.as_node()) {
-      return;
-    }
-
+  fn visit_call_expression(&mut self, call: &CallExpression<'a>) {
     // arguments are evaluated before the callee
-    for arg in call_expr.args {
-      self.traverse(arg.as_node(), ctx);
+    self.visit_arguments(&call.arguments);
+    if matches!(&call.callee, Expression::Super(_)) {
+      self.record(FirstAppeared::SuperCalled);
+    }
+    walk::walk_call_expression(self, call);
+  }
+
+  // `this` and `super` inside nested functions are not checked.
+  fn visit_function(&mut self, _func: &Function<'a>, _flags: ScopeFlags) {}
+
+  fn visit_arrow_function_expression(
+    &mut self,
+    _arrow: &ArrowFunctionExpression<'a>,
+  ) {
+  }
+}
+
+fn check_constructor_body(body: &FunctionBody, ctx: &mut Context) {
+  for stmt in &body.statements {
+    match check_stmt_for_this_before_super(stmt) {
+      None => continue,
+      Some(FirstAppeared::SuperCalled) => break,
+      Some(FirstAppeared::ThisAccessed(span))
+      | Some(FirstAppeared::SuperAccessed(span)) => {
+        ctx.add_diagnostic_with_hint(span, CODE, MESSAGE, HINT);
+      }
+    }
+  }
+}
+
+impl Handler<'_> for NoThisBeforeSuperHandler {
+  fn class(&mut self, n: &Class, _ctx: &mut Context) {
+    let is_derived = n.heritage.is_some();
+    self.is_derived_class.push(is_derived);
+  }
+
+  fn class_exit(&mut self, _n: &Class, _ctx: &mut Context) {
+    self.is_derived_class.pop();
+  }
+
+  fn method_definition(
+    &mut self,
+    n: &deno_ast::oxc::ast::ast::MethodDefinition,
+    ctx: &mut Context,
+  ) {
+    if n.kind != MethodDefinitionKind::Constructor {
+      return;
     }
 
-    if self.yet_appeared()
-      && matches!(call_expr.callee, ast_view::Callee::Super(_))
-    {
-      self.first_appeared = Some(FirstAppeared::SuperCalled);
+    if !self.inside_derived_class() {
+      return;
+    }
+
+    if let Some(body) = &n.value.body {
+      check_constructor_body(body, ctx);
     }
   }
 }
@@ -292,6 +245,15 @@ class A extends B {
   fn no_this_before_super_invalid() {
     assert_lint_err! {
       NoThisBeforeSuper,
+      "class A extends B { constructor() { for (var a of b) super.foo(); } }": [
+        { col: 53, message: MESSAGE, hint: HINT }
+      ],
+      "class A extends B { constructor() { for (const a of this.b) {} super(); } }": [
+        { col: 52, message: MESSAGE, hint: HINT }
+      ],
+      "class A extends B { constructor() { while (a) { this.a = 0; } super(); } }": [
+        { col: 48, message: MESSAGE, hint: HINT }
+      ],
       r#"
 class A extends B {
   constructor() {

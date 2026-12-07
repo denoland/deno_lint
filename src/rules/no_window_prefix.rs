@@ -5,13 +5,14 @@ use super::LintRule;
 use crate::diagnostic::LintFix;
 use crate::diagnostic::LintFixChange;
 use crate::handler::Handler;
-use crate::handler::Traverse;
+use crate::swc_util::MemberObjects;
 use crate::tags;
 use crate::tags::Tags;
-use crate::Program;
 
-use deno_ast::view as ast_view;
-use deno_ast::SourceRanged;
+use deno_ast::oxc::ast::ast::{
+  ComputedMemberExpression, Expression, PrivateFieldExpression, Program,
+  StaticMemberExpression, TemplateLiteral,
+};
 use if_chain::if_chain;
 use once_cell::sync::Lazy;
 use std::collections::HashSet;
@@ -34,12 +35,13 @@ impl LintRule for NoWindowPrefix {
     CODE
   }
 
-  fn lint_program_with_ast_view(
+  fn lint_program_with_ast_view<'a>(
     &self,
-    context: &mut Context,
-    program: Program<'_>,
+    context: &mut Context<'a>,
+    program: &Program<'a>,
   ) {
-    NoWindowPrefixHandler.traverse(program, context);
+    let mut handler = NoWindowPrefixHandler::default();
+    crate::handler::traverse_program(&mut handler, program, context);
   }
 }
 
@@ -205,51 +207,81 @@ static PROPERTY_DENY_LIST: Lazy<HashSet<&'static str>> = Lazy::new(|| {
   .collect()
 });
 
-/// Extracts a symbol from the given expression if the symbol is statically determined (otherwise,
-/// return `None`).
-fn extract_symbol<'a>(expr: &'a ast_view::MemberExpr) -> Option<&'a str> {
-  use deno_ast::view::{Expr, Lit, MemberProp, Tpl};
-  match &expr.prop {
-    MemberProp::Ident(ident) => Some(ident.sym()),
-    MemberProp::PrivateName(name) => Some(name.name()),
-    MemberProp::Computed(prop) => match &prop.expr {
-      Expr::Lit(Lit::Str(s)) => s.value().as_str(),
-      // If it's computed, this MemberExpr looks like `foo[bar]`
-      Expr::Ident(_) => None,
-      Expr::Tpl(Tpl { exprs, quasis, .. })
-        if exprs.is_empty() && quasis.len() == 1 =>
-      {
-        Some(quasis[0].raw())
+/// Extracts the property symbol from a StaticMemberExpression.
+fn extract_symbol_static<'a>(
+  expr: &'a StaticMemberExpression<'a>,
+) -> Option<&'a str> {
+  Some(expr.property.name.as_str())
+}
+
+/// Extracts the property symbol from a ComputedMemberExpression, if statically determinable.
+fn extract_symbol_computed<'a>(
+  expr: &'a ComputedMemberExpression<'a>,
+) -> Option<&'a str> {
+  match &expr.expression {
+    Expression::StringLiteral(s) => s.value.as_str(),
+    Expression::TemplateLiteral(tpl) => {
+      let TemplateLiteral {
+        expressions,
+        quasis,
+        ..
+      } = &**tpl;
+      if expressions.is_empty() && quasis.len() == 1 {
+        Some(quasis[0].value.raw.as_str())
+      } else {
+        None
       }
-      _ => None,
-    },
+    }
+    // If it's a computed identifier like `window[bar]`, skip
+    Expression::Identifier(_) => None,
+    _ => None,
   }
 }
 
-struct NoWindowPrefixHandler;
+#[derive(Default)]
+struct NoWindowPrefixHandler {
+  member_objects: MemberObjects,
+}
 
-impl Handler for NoWindowPrefixHandler {
-  fn member_expr(
+impl NoWindowPrefixHandler {
+  fn is_window_global(
+    &self,
+    ident: &deno_ast::oxc::ast::ast::IdentifierReference,
+    ctx: &Context,
+  ) -> bool {
+    if ident.name != "window" {
+      return false;
+    }
+    if let Some(ref_id) = ident.reference_id.get() {
+      let reference = ctx.scoping().get_reference(ref_id);
+      if reference.symbol_id().is_some() {
+        return false;
+      }
+    }
+    true
+  }
+
+  fn check_member_expr(
     &mut self,
-    member_expr: &ast_view::MemberExpr,
+    object: &Expression,
+    prop_symbol: Option<&str>,
+    full_span: deno_ast::oxc::span::Span,
+    obj_span: deno_ast::oxc::span::Span,
     ctx: &mut Context,
   ) {
     // Don't check chained member expressions (e.g. `foo.bar.baz`)
-    if member_expr.parent().is::<ast_view::MemberExpr>() {
+    if self.member_objects.is_object_of_member(full_span) {
       return;
     }
 
-    use deno_ast::view::Expr;
     if_chain! {
-      if let Expr::Ident(obj_ident) = &member_expr.obj;
-      let obj_symbol = obj_ident.sym();
-      if obj_symbol == "window";
-      if ctx.scope().is_global(&obj_ident.inner.to_id());
-      if let Some(prop_symbol) = extract_symbol(member_expr);
-      if PROPERTY_DENY_LIST.contains(prop_symbol);
+      if let Expression::Identifier(obj_ident) = object;
+      if self.is_window_global(obj_ident, ctx);
+      if let Some(prop_sym) = prop_symbol;
+      if PROPERTY_DENY_LIST.contains(prop_sym);
       then {
         ctx.add_diagnostic_with_fixes(
-          member_expr.range(),
+          full_span,
           CODE,
           MESSAGE,
           Some(HINT.into()),
@@ -257,12 +289,60 @@ impl Handler for NoWindowPrefixHandler {
             description: FIX_DESC.into(),
             changes: vec![LintFixChange {
               new_text: "globalThis".into(),
-              range: obj_ident.range(),
+              range: obj_span,
             }],
           }]
         );
       }
     }
+  }
+}
+
+impl Handler<'_> for NoWindowPrefixHandler {
+  fn static_member_expression(
+    &mut self,
+    expr: &StaticMemberExpression,
+    ctx: &mut Context,
+  ) {
+    self.member_objects.visit(&expr.object);
+    let prop_symbol = extract_symbol_static(expr);
+    self.check_member_expr(
+      &expr.object,
+      prop_symbol,
+      expr.span,
+      match &expr.object {
+        Expression::Identifier(ident) => ident.span,
+        _ => expr.span,
+      },
+      ctx,
+    );
+  }
+
+  fn computed_member_expression(
+    &mut self,
+    expr: &ComputedMemberExpression,
+    ctx: &mut Context,
+  ) {
+    self.member_objects.visit(&expr.object);
+    let prop_symbol = extract_symbol_computed(expr);
+    self.check_member_expr(
+      &expr.object,
+      prop_symbol,
+      expr.span,
+      match &expr.object {
+        Expression::Identifier(ident) => ident.span,
+        _ => expr.span,
+      },
+      ctx,
+    );
+  }
+
+  fn private_field_expression(
+    &mut self,
+    expr: &PrivateFieldExpression,
+    _ctx: &mut Context,
+  ) {
+    self.member_objects.visit(&expr.object);
   }
 }
 
@@ -381,6 +461,8 @@ mod tests {
       // Make sure that no false positives are triggered on chained member
       // expressions
       r#"foo.window.fetch();"#,
+      // or on the object of another member expression, like in swc
+      r#"window.navigator.userAgent;"#,
     };
   }
 
