@@ -72,22 +72,48 @@ pub fn parse_line_ignore_directives(
   ignore_diagnostic_directive: &str,
   program: ast_view::Program,
 ) -> HashMap<usize, LineIgnoreDirective> {
-  program
-    .comment_container()
-    .all_comments()
-    .filter_map(|comment| {
-      parse_ignore_comment(ignore_diagnostic_directive, comment, true).map(
-        |directive| {
-          // Key by the line the comment *ends* on so that the directive
-          // applies to the following line. This matters for block comments
-          // (`/* ... */`) that may span multiple lines; for line comments
-          // the start and end line are the same.
-          (
-            program.text_info().line_index(directive.range().end),
-            directive,
-          )
-        },
-      )
+  let comment_container = program.comment_container();
+  let comments = comment_container.all_comments().collect::<Vec<_>>();
+  let text_info = program.text_info();
+
+  comments
+    .iter()
+    .enumerate()
+    .filter_map(|(index, comment)| {
+      let mut directive =
+        parse_ignore_comment(ignore_diagnostic_directive, comment, true)?;
+
+      if comment.kind == CommentKind::Line
+        && has_ignore_reason(ignore_diagnostic_directive, comment)
+      {
+        // An explicit `--` reason may continue through adjacent line comments.
+        // A blank line, block comment, or another directive ends the reason.
+        let mut previous_comment = *comment;
+        for next_comment in &comments[index + 1..] {
+          let previous_line =
+            text_info.line_index(previous_comment.range().end);
+          let next_line = text_info.line_index(next_comment.range().start);
+          let is_next_line = next_line == previous_line + 1;
+          let is_new_directive =
+            is_ignore_comment(ignore_diagnostic_directive, next_comment);
+
+          if next_comment.kind != CommentKind::Line
+            || !is_next_line
+            || is_new_directive
+          {
+            break;
+          }
+
+          directive.range =
+            SourceRange::new(directive.range.start, next_comment.range().end);
+          previous_comment = next_comment;
+        }
+      }
+
+      // Key by the line the comment *ends* on so that the directive applies
+      // to the following line. This matters for block comments (`/* ... */`)
+      // and explanations that span multiple line comments.
+      Some((text_info.line_index(directive.range().end), directive))
     })
     .collect()
 }
@@ -185,6 +211,29 @@ fn parse_ignore_comment<T: DirectiveKind>(
   None
 }
 
+fn has_ignore_reason(
+  ignore_diagnostic_directive: &str,
+  comment: &Comment,
+) -> bool {
+  is_ignore_comment(ignore_diagnostic_directive, comment)
+    && comment
+      .text
+      .trim()
+      .strip_prefix(ignore_diagnostic_directive)
+      .is_some_and(|text| text.contains("--"))
+}
+
+fn is_ignore_comment(
+  ignore_diagnostic_directive: &str,
+  comment: &Comment,
+) -> bool {
+  comment
+    .text
+    .split_whitespace()
+    .next()
+    .is_some_and(|prefix| prefix == ignore_diagnostic_directive)
+}
+
 #[cfg(test)]
 mod tests {
   use super::*;
@@ -280,6 +329,39 @@ function foo() {}
       // so it suppresses the following line.
       let d = line_directives.get(&5).unwrap();
       assert_eq!(d.codes, code_map(["no-empty"]));
+    });
+  }
+
+  #[test]
+  fn test_parse_multiline_line_ignore_explanation() {
+    let source_code = r#"
+// deno-lint-ignore no-explicit-any -- This explanation is continued on the
+// next line because it is too long for a single line.
+const value: any = 1;
+
+// deno-lint-ignore no-empty -- First directive.
+// deno-lint-ignore no-explicit-any -- Second directive.
+const other: any = 2;
+
+// deno-lint-ignore no-debugger -- A blank line ends the explanation.
+
+// This comment is not part of the explanation.
+debugger;
+"#;
+
+    test_util::parse_and_then(source_code, |program| {
+      let line_directives =
+        parse_line_ignore_directives("deno-lint-ignore", program);
+
+      assert_eq!(line_directives.len(), 4);
+      let d = line_directives.get(&2).unwrap();
+      assert_eq!(d.codes, code_map(["no-explicit-any"]));
+      let d = line_directives.get(&5).unwrap();
+      assert_eq!(d.codes, code_map(["no-empty"]));
+      let d = line_directives.get(&6).unwrap();
+      assert_eq!(d.codes, code_map(["no-explicit-any"]));
+      let d = line_directives.get(&9).unwrap();
+      assert_eq!(d.codes, code_map(["no-debugger"]));
     });
   }
 

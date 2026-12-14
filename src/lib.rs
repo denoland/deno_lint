@@ -200,6 +200,19 @@ const fooBar: any = 42;
   }
 
   #[test]
+  fn multiline_ignore_explanation() {
+    let diagnostics = lint_recommended_rules(
+      r#"
+// deno-lint-ignore no-explicit-any -- The reason for this exception is long,
+// so it continues on the next line.
+export const value: any = 42;
+      "#,
+    );
+
+    assert!(diagnostics.is_empty());
+  }
+
+  #[test]
   fn ban_unused_ignore_not_report_unexecuted_rule() {
     use crate::rules::camelcase::Camelcase;
     let diagnostics = lint_specified_rule(
